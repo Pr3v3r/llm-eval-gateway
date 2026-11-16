@@ -1,0 +1,7 @@
+.env
+*.db
+__pycache__/
+.venv/
+*.pyc
+.pytest_cache/
+evals/results.json

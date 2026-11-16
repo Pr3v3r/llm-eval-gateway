@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LLM Eval Gateway Dashboard</title>
+  <style>
+    :root {
+      --bg: #f6f7f9; --fg: #1f2937; --card: #ffffff; --muted: #6b7280;
+      --border: #e5e7eb; --accent: #2563eb; --good: #059669; --warn: #d97706;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f172a; --fg: #e5e7eb; --card: #111827; --muted: #9ca3af;
+        --border: #374151; --accent: #60a5fa; --good: #34d399; --warn: #fbbf24;
+      }
+    }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--fg); }
+    .wrap { max-width: 1200px; margin: 0 auto; padding: 20px; }
+    h1 { margin: 0 0 4px; font-size: 1.6rem; }
+    .sub { color: var(--muted); margin-bottom: 16px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 16px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 14px; }
+    .label { color: var(--muted); font-size: 0.85rem; }
+    .value { font-size: 1.4rem; font-weight: 600; margin-top: 4px; }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 16px; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+    th, td { border-bottom: 1px solid var(--border); padding: 8px; text-align: left; vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; }
+    pre { white-space: pre-wrap; word-break: break-word; margin: 0; font-size: 0.8rem; }
+    .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; background: var(--border); font-size: 0.8rem; }
+    @media (max-width: 900px) { .row { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>LLM Eval Gateway Dashboard</h1>
+    <div class="sub">Auto-refreshes every 5s from <code>/api/stats</code></div>
+
+    <div class="grid">
+      <div class="card"><div class="label">Total Requests</div><div class="value" id="total">-</div></div>
+      <div class="card"><div class="label">p50 Latency (ms)</div><div class="value" id="p50">-</div></div>
+      <div class="card"><div class="label">p95 Latency (ms)</div><div class="value" id="p95">-</div></div>
+      <div class="card"><div class="label">Total Cost (USD)</div><div class="value" id="cost">-</div></div>
+      <div class="card"><div class="label">Fallback Rate</div><div class="value" id="fallback">-</div></div>
+    </div>
+
+    <div class="row">
+      <div class="card">
+        <h3>Cost & Avg Latency per Prompt Version</h3>
+        <table><thead><tr><th>Version</th><th>Cost (USD)</th><th>Avg Latency (ms)</th></tr></thead>
+        <tbody id="byVersion"></tbody></table>
+      </div>
+      <div class="card">
+        <h3>Guardrail Triggers by Type</h3>
+        <table><thead><tr><th>Type</th><th>Count</th></tr></thead>
+        <tbody id="guardrails"></tbody></table>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Last 20 Redacted Requests</h3>
+      <table>
+        <thead><tr><th>Time</th><th>Ver</th><th>Model</th><th>Fallback</th><th>Latency</th><th>Cost</th><th>Status</th><th>Redactions</th><th>Prompt / Snippet</th></tr></thead>
+        <tbody id="recent"></tbody>
+      </table>
+    </div>
+  </div>
+  <script>
+    function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+    async function refresh() {
+      try {
+        const res = await fetch('/api/stats');
+        const d = await res.json();
+        document.getElementById('total').textContent = d.total_requests ?? 0;
+        document.getElementById('p50').textContent = d.p50_latency_ms ?? 0;
+        document.getElementById('p95').textContent = d.p95_latency_ms ?? 0;
+        document.getElementById('cost').textContent = (d.total_cost_usd ?? 0).toFixed(6);
+        document.getElementById('fallback').textContent = ((d.fallback_rate ?? 0) * 100).toFixed(1) + '%';
+
+        const versions = new Set([...Object.keys(d.cost_per_prompt_version||{}), ...Object.keys(d.avg_latency_per_prompt_version||{})]);
+        const byV = [...versions].sort().map(v => `<tr><td>${esc(v)}</td><td>${(d.cost_per_prompt_version?.[v]??0).toFixed(6)}</td><td>${(d.avg_latency_per_prompt_version?.[v]??0).toFixed(2)}</td></tr>`).join('') || '<tr><td colspan="3">No data</td></tr>';
+        document.getElementById('byVersion').innerHTML = byV;
+
+        const g = Object.entries(d.guardrail_triggers_by_type||{}).sort();
+        document.getElementById('guardrails').innerHTML = g.map(([k,v]) => `<tr><td>${esc(k)}</td><td>${v}</td></tr>`).join('') || '<tr><td colspan="2">No triggers</td></tr>';
+
+        const recent = (d.recent_requests||[]).map(r => {
+          const reds = Object.keys(r.redactions||{}).length ? esc(JSON.stringify(r.redactions)) : '-';
+          const prompt = `<pre>${esc(r.redacted_prompt||'')}\n---\n${esc(r.response_snippet||'')}</pre>`;
+          return `<tr><td>${esc(r.ts)}</td><td>${esc(r.prompt_version)}</td><td>${esc(r.model)}</td><td>${r.fallback?'yes':'no'}</td><td>${esc(r.latency_ms)}</td><td>${Number(r.cost_usd||0).toFixed(6)}</td><td><span class="pill">${esc(r.status)}</span></td><td><pre>${reds}</pre></td><td>${prompt}</td></tr>`;
+        }).join('') || '<tr><td colspan="9">No requests yet</td></tr>';
+        document.getElementById('recent').innerHTML = recent;
+      } catch (e) {
+        console.error(e);
+      }
+    }
+    refresh();
+    setInterval(refresh, 5000);
+  </script>
+</body>
+</html>

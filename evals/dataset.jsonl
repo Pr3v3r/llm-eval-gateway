@@ -1,0 +1,20 @@
+{"id": "net-1", "input": "Users report intermittent network latency and packet loss to the VPN gateway.", "expected_category": "network"}
+{"id": "net-2", "input": "DNS network resolution failures causing connectivity timeout for internal services.", "expected_category": "network"}
+{"id": "net-3", "input": "Core router interface flapping leads to network outage between data centers.", "expected_category": "network"}
+{"id": "db-1", "input": "Production database PostgreSQL replica lag is increasing and queries time out.", "expected_category": "database"}
+{"id": "db-2", "input": "MySQL database deadlock detected during peak transaction load on orders table.", "expected_category": "database"}
+{"id": "db-3", "input": "SQL query performance degraded after schema change on primary database.", "expected_category": "database"}
+{"id": "stor-1", "input": "Storage volume nearing full disk capacity and inode exhaustion on filesystem.", "expected_category": "storage"}
+{"id": "stor-2", "input": "S3 bucket access errors and object storage latency impacting backups.", "expected_category": "storage"}
+{"id": "auth-1", "input": "Users cannot login due to SSO auth token expiration and OAuth callback errors.", "expected_category": "auth"}
+{"id": "auth-2", "input": "LDAP credential validation failures prevent MFA authentication for admins.", "expected_category": "auth"}
+{"id": "auth-3", "input": "Permission denied errors after auth policy change affecting service accounts.", "expected_category": "auth"}
+{"id": "dep-1", "input": "Kubernetes deployment rollout stuck after new release in CI/CD pipeline.", "expected_category": "deployment"}
+{"id": "dep-2", "input": "Helm deployment failed during production release causing partial rollout.", "expected_category": "deployment"}
+{"id": "dep-3", "input": "CI/CD pipeline deployment stage times out while pushing new container build.", "expected_category": "deployment"}
+{"id": "app-1", "input": "Customer-facing application API returns 500 errors and service crash loops.", "expected_category": "application"}
+{"id": "app-2", "input": "Backend service exception in application worker causing job processing bug.", "expected_category": "application"}
+{"id": "app-3", "input": "Mobile app reports API timeout and application error on checkout service.", "expected_category": "application"}
+{"id": "sec-1", "input": "Security team detected malware intrusion attempt exploiting a known vulnerability.", "expected_category": "security"}
+{"id": "sec-2", "input": "Phishing campaign led to suspected credential breach; ransomware CVE under review.", "expected_category": "security"}
+{"id": "cap-1", "input": "Cluster CPU and memory capacity exhausted causing scaling overload and quota throttle.", "expected_category": "capacity"}
