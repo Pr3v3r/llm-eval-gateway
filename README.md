@@ -131,19 +131,33 @@ curl -s -X POST http://127.0.0.1:8000/v1/generate \
 - Uploads `evals/results.json` as an artifact.
 
 ## Results
-Measured 2026-11-16 (reproducible). Full details in [`BENCHMARKS.md`](BENCHMARKS.md).
+Measured 2026-11-16. Full details in [`BENCHMARKS.md`](BENCHMARKS.md).
+
+### Live Gemini (passing, 20-case eval)
+**Models:** `PRIMARY_MODEL=gemini-3-flash-preview`, `FALLBACK_MODEL=gemini-flash-lite-latest` (validated active for the provided key).
 
 | Metric | Value |
 |---|---:|
-| **Tests** | `pytest -q`: **15 passed, 0 failed (100%)** |
-| **Eval (mock, 20 cases)** JSON validity | **100.0%** (20/20) |
-| **Eval (mock, 20 cases)** category accuracy | **85.0%** (17/20) |
-| **Eval (mock) p50 latency** | **13.08 ms** |
-| **Eval (mock) p95 latency** | **25.34 ms** |
-| **Eval (mock) total estimated cost** | **$0.00011187** (~$0.00559 per 1k requests, linear extrapolation) |
-| **Guardrail/PII stress (5 reqs, synthetic secrets)** redaction detection | **100.0%** |
-| **Guardrail** redacted before model egress/storage | **100.0%** (no raw markers in stored prompts) |
-| **Gateway processing overhead (mock, end-to-end)** | avg **30.53 ms**, p50 **25.56 ms**, p95/max **50.76 ms** |
-| **Fallback resilience (10 reqs, `MOCK_FAIL_PRIMARY=1`)** recovery rate | **100.0%** (`primary-mock` → `fallback-mock`) |
+| **`python evals/run_eval.py` (live)** | **PASS** |
+| JSON validity | **100.0%** (20/20) |
+| Category accuracy | **100.0%** (20/20) |
+| p50 latency | **2738.92 ms** |
+| p95 latency | **3430.04 ms** (run_eval: 3708.07 ms, SLA 8000 ms) |
+| Total estimated cost | **$0.00067580** (~$0.03379 per 1k requests) |
 
-**Live Gemini eval (key present in `.env`, `LLM_MOCK=0`):** attempted 20-case run via app; `generateContent` calls did not succeed in this environment (observed `404 NOT_FOUND` "model ... no longer available to new users" for probed model e.g. `gemini-2.5-flash`, and timeouts on other probes), so live JSON validity/accuracy/cost-from-successful-calls could not be collected (**0/20 successful, $0.000000 recorded**). See `BENCHMARKS.md` for exact probe notes. Mock metrics above are fully reproducible without external model access.
+### Mock comparison (reproducible, deterministic, 20-case eval)
+| Metric | Value |
+|---|---:|
+| JSON validity | **100.0%** (20/20) |
+| Category accuracy | **85.0%** (17/20) |
+| p50 latency | **13.08 ms** |
+| p95 latency | **25.34 ms** |
+| Total estimated cost | **$0.00011187** (~$0.00559 per 1k requests) |
+
+### Guardrails, resilience, tests
+| Metric | Value |
+|---|---:|
+| **Tests** (`pytest -q`) | **15 passed, 0 failed (100%)** |
+| **PII/secrets redaction** (5 synthetic requests) | **100.0% detection**, **100.0% redacted before model egress/storage** |
+| **Gateway processing overhead** (mock, end-to-end) | avg **30.53 ms**, p50 **25.56 ms**, p95/max **50.76 ms** |
+| **Fallback recovery** (10 reqs, `MOCK_FAIL_PRIMARY=1`) | **100.0%** (`primary-mock` → `fallback-mock`) |
