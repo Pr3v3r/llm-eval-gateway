@@ -199,6 +199,54 @@ PowerShell notes:
 - `ollama:` requests send `think:false`, so qwen3 skips hidden reasoning.
 - Results land in `.\evals\results\results_<timestamp>_ollama-qwen3-14b_live.json`.
 
+### Diagnosing a live Ollama failure
+
+If a live Ollama run reports `invalid_model_output`, inspect one **raw**
+response with the exact prompt and request body the gateway sends. This
+bypasses the gateway entirely, so anything it prints is the model's real output:
+
+```powershell
+$system = "You are an IT-ops triage assistant. Return ONLY JSON with keys category, severity, summary, next_step. category must be one of: network, database, storage, auth, deployment, application, security, capacity. severity must be one of: P1, P2, P3, P4."
+
+$body = @{
+  model   = "qwen3:14b"
+  messages = @(
+    @{ role = "system"; content = $system },
+    @{ role = "user";   content = "Users report intermittent network latency and packet loss to the VPN gateway." }
+  )
+  format = @{
+    type = "object"
+    properties = @{
+      category  = @{ type = "string"; enum = @("application","auth","capacity","database","deployment","network","security","storage") }
+      severity  = @{ type = "string"; enum = @("P1","P2","P3","P4") }
+      summary   = @{ type = "string" }
+      next_step = @{ type = "string" }
+    }
+    required          = @("category","severity","summary","next_step")
+    additionalProperties = $false
+  }
+  stream  = $false
+  think   = $false
+  options = @{ temperature = 0 }
+} | ConvertTo-Json -Depth 8
+
+$resp = Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/chat" `
+  -Method Post -ContentType "application/json" -Body $body
+
+# 1) the raw model output (this is exactly what the gateway parses)
+$resp.message.content
+# 2) usage and timings the gateway records
+"prompt_eval_count=$($resp.prompt_eval_count) eval_count=$($resp.eval_count) total_duration=$($resp.total_duration)"
+```
+
+What to look for:
+- A `severity` outside `P1`-`P4` (e.g. `high`/`critical`) or a missing key —
+  that is what fails strict validation. The gateway now asks for a JSON
+  **schema** (`format` is an object) so the decoder cannot emit those values.
+- Text that is not a bare JSON object (prose, markdown fences).
+- `prompt_eval_count` / `eval_count` of `0` or absent — those are the token
+  counts the eval records; zero here means Ollama did not report usage.
+
 A single gateway request against each provider:
 
 ```bash

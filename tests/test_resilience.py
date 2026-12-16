@@ -117,6 +117,94 @@ def test_validate_rejects_non_object_output():
         validate_triage_output(None)
 
 
+def test_eval_prompt_version_states_enforced_severity_vocabulary():
+    """Regression guard for the 0%-validity Ollama run.
+
+    The eval sends prompt_version="v1", and validate_triage_output() enforces a
+    P1-P4 severity for EVERY prompt version. v1 previously never told the model
+    that, so models were free to answer "high"/"critical" and fail validation.
+    """
+    from app.main import SYSTEM_PROMPTS
+
+    prompt = SYSTEM_PROMPTS["v1"]
+    assert "severity" in prompt
+    for token in ("P1", "P2", "P3", "P4"):
+        assert token in prompt, f"v1 prompt does not state severity {token}"
+
+
+def test_ollama_schema_matches_validation_contract():
+    from app.main import (
+        REQUIRED_OUTPUT_FIELDS,
+        TRIAGE_OUTPUT_SCHEMA,
+        VALID_CATEGORIES,
+        VALID_SEVERITIES,
+    )
+
+    schema = TRIAGE_OUTPUT_SCHEMA
+    assert schema["type"] == "object"
+    assert set(schema["required"]) == set(REQUIRED_OUTPUT_FIELDS)
+    assert set(schema["properties"]["category"]["enum"]) == set(VALID_CATEGORIES)
+    assert set(schema["properties"]["severity"]["enum"]) == set(VALID_SEVERITIES)
+    for field in REQUIRED_OUTPUT_FIELDS:
+        assert schema["properties"][field]["type"] == "string"
+
+
+def test_failed_request_reports_fallback_model_and_usage(monkeypatch, tmp_path):
+    calls = []
+
+    async def fake_mock(model, prompt, prompt_version, is_primary):
+        calls.append(model)
+        # both attempts return an out-of-contract severity
+        return {
+            "output": {**VALID_OUTPUT, "severity": "high"},
+            "input_tokens": 111,
+            "output_tokens": 22,
+        }
+
+    with gateway(
+        monkeypatch,
+        tmp_path,
+        LLM_MOCK="1",
+        MOCK_FAIL_PRIMARY="0",
+        PRIMARY_MODEL="primary-mock",
+        FALLBACK_MODEL="fallback-mock",
+    ) as (main, client):
+        monkeypatch.setattr(main, "mock_generate", fake_mock)
+        resp = client.post("/v1/generate", json={"input": "database outage"})
+
+    assert resp.status_code == 502
+    detail = resp.json()["detail"]
+    assert detail["error"] == "invalid_model_output"
+    # the failure really did go through the fallback, and the provider really
+    # did consume tokens -- neither may be reported as zero
+    assert detail["fallback"] is True
+    assert detail["model"] == "fallback-mock"
+    assert detail["input_tokens"] == 111
+    assert detail["output_tokens"] == 22
+    assert len(calls) == 3  # 2 primary + 1 fallback
+
+    stats = client.get("/api/stats").json()
+    assert stats["recent_requests"][0]["fallback"] is True
+    assert stats["recent_requests"][0]["model"] == "fallback-mock"
+
+
+def test_config_error_reports_honest_zero_usage(monkeypatch, tmp_path):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    with gateway(
+        monkeypatch, tmp_path, LLM_MOCK="0", PRIMARY_MODEL="gemini-1.5-flash"
+    ) as (main, client):
+        resp = client.post("/v1/generate", json={"input": "database outage"})
+
+    assert resp.status_code == 503
+    detail = resp.json()["detail"]
+    assert detail["error"] == "provider_not_configured"
+    # no provider call happened, so zero is the truthful value
+    assert detail["fallback"] is False
+    assert detail["input_tokens"] == 0
+    assert detail["output_tokens"] == 0
+
+
 def test_safe_error_never_echoes_raw_exception_text():
     import app.main as main
 
@@ -491,7 +579,12 @@ def test_ollama_model_prefix_routes_without_gemini_key(monkeypatch, tmp_path):
     assert data["cost_usd"] == 0.0
     assert seen["url"] == "http://ollama.local:11434/api/chat"
     assert seen["body"]["model"] == "llama3.2"
-    assert seen["body"]["format"] == "json"
+    # structured-output schema (not the generic "json" mode) so the decoder
+    # cannot emit a value outside the strict validation contract
+    fmt = seen["body"]["format"]
+    assert isinstance(fmt, dict)
+    assert set(fmt["required"]) == {"category", "severity", "summary", "next_step"}
+    assert fmt["properties"]["severity"]["enum"] == ["P1", "P2", "P3", "P4"]
     # reasoning disabled for deterministic structured output
     assert seen["body"]["think"] is False
     # never pull/download a model

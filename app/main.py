@@ -73,7 +73,8 @@ SYSTEM_PROMPTS: Dict[str, str] = {
     "v1": (
         "You are an IT-ops triage assistant. Return ONLY JSON with keys "
         "category, severity, summary, next_step. "
-        "category must be one of: network, database, storage, auth, deployment, application, security, capacity."
+        "category must be one of: network, database, storage, auth, deployment, application, security, capacity. "
+        "severity must be one of: P1, P2, P3, P4."
     ),
     "v2": (
         "You are an IT-ops triage assistant. Return ONLY JSON with keys "
@@ -98,6 +99,21 @@ VALID_CATEGORIES = frozenset(
 VALID_SEVERITIES = frozenset({"P1", "P2", "P3", "P4"})
 REQUIRED_OUTPUT_FIELDS = ("category", "severity", "summary", "next_step")
 
+# Ollama structured-output schema: mirrors the strict validation contract so the
+# decoder physically cannot emit an unknown category, a non P1-P4 severity, or
+# omit a required key. Generic format:"json" only guarantees *some* JSON.
+TRIAGE_OUTPUT_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "category": {"type": "string", "enum": sorted(VALID_CATEGORIES)},
+        "severity": {"type": "string", "enum": sorted(VALID_SEVERITIES)},
+        "summary": {"type": "string"},
+        "next_step": {"type": "string"},
+    },
+    "required": list(REQUIRED_OUTPUT_FIELDS),
+    "additionalProperties": False,
+}
+
 
 def estimate_cost_usd(model: str, input_tokens: int, output_tokens: int) -> float:
     if model.startswith("ollama:"):
@@ -111,6 +127,11 @@ def estimate_cost_usd(model: str, input_tokens: int, output_tokens: int) -> floa
 
 class OutputValidationError(ValueError):
     """Model output failed strict schema/enum validation. Retryable."""
+
+    # Provider-reported usage, preserved when known so a failed request still
+    # reports the tokens the provider actually consumed.
+    input_tokens: int = 0
+    output_tokens: int = 0
 
 
 class ProviderConfigError(RuntimeError):
@@ -135,6 +156,8 @@ class GenerationError(Exception):
         model: str,
         fallback: bool,
         cause: Optional[BaseException] = None,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
     ) -> None:
         super().__init__(message)
         self.code = code
@@ -143,6 +166,8 @@ class GenerationError(Exception):
         self.model = model
         self.fallback = fallback
         self.cause = cause
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
 
 
 def validate_triage_output(output: Any) -> Dict[str, Any]:
@@ -271,7 +296,7 @@ async def ollama_generate(model: str, prompt: str, system_prompt: str) -> Dict[s
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": prompt},
         ],
-        "format": "json",
+        "format": TRIAGE_OUTPUT_SCHEMA,
         "stream": False,
         # qwen3 and other reasoning models waste latency/tokens on hidden
         # thinking; disable it for deterministic structured triage output.
@@ -294,9 +319,15 @@ async def ollama_generate(model: str, prompt: str, system_prompt: str) -> Dict[s
     if data.get("error"):
         raise OutputValidationError("provider reported an error response")
     text = (data.get("message") or {}).get("content", "")
-    output = _parse_json_object(text)
     input_tokens = int(data.get("prompt_eval_count", 0) or 0)
     output_tokens = int(data.get("eval_count", 0) or 0)
+    try:
+        output = _parse_json_object(text)
+    except OutputValidationError as exc:
+        # The provider answered (and billed); keep its usage for telemetry.
+        exc.input_tokens = input_tokens
+        exc.output_tokens = output_tokens
+        raise
     # Local inference: no per-token API charge.
     return {
         "output": output,
@@ -332,10 +363,15 @@ async def gemini_generate(model: str, prompt: str, system_prompt: str) -> Dict[s
     if not candidates:
         raise OutputValidationError("provider returned no candidates")
     parts = (candidates[0].get("content") or {}).get("parts") or [{}]
-    output = _parse_json_object(parts[0].get("text", ""))
     usage = data.get("usageMetadata", {}) or {}
     input_tokens = int(usage.get("promptTokenCount", 0) or 0)
     output_tokens = int(usage.get("candidatesTokenCount", 0) or 0)
+    try:
+        output = _parse_json_object(parts[0].get("text", ""))
+    except OutputValidationError as exc:
+        exc.input_tokens = input_tokens
+        exc.output_tokens = output_tokens
+        raise
     return {"output": output, "input_tokens": input_tokens, "output_tokens": output_tokens}
 
 
@@ -393,7 +429,16 @@ def _as_generation_error(
     exc: Optional[BaseException], *, model: str, fallback: bool
 ) -> GenerationError:
     code, message, status = safe_error(exc)
-    return GenerationError(code, message, status, model, fallback, exc)
+    return GenerationError(
+        code,
+        message,
+        status,
+        model,
+        fallback,
+        exc,
+        input_tokens=getattr(exc, "input_tokens", 0),
+        output_tokens=getattr(exc, "output_tokens", 0),
+    )
 
 
 async def call_model(model: str, prompt: str, prompt_version: str, is_primary: bool) -> Dict[str, Any]:
@@ -407,10 +452,16 @@ async def call_model(model: str, prompt: str, prompt_version: str, is_primary: b
             result = await ollama_generate(model_name, prompt, system_prompt)
         else:
             result = await gemini_generate(model_name, prompt, system_prompt)
-    # Strict structured output validation for every provider and mode.
-    result["output"] = validate_triage_output(result.get("output"))
     input_tokens = int(result.get("input_tokens", 0) or 0)
     output_tokens = int(result.get("output_tokens", 0) or 0)
+    # Strict structured output validation for every provider and mode.
+    try:
+        result["output"] = validate_triage_output(result.get("output"))
+    except OutputValidationError as exc:
+        # The provider did answer (and bill); keep its usage for telemetry.
+        exc.input_tokens = input_tokens
+        exc.output_tokens = output_tokens
+        raise
     result["input_tokens"] = input_tokens
     result["output_tokens"] = output_tokens
     result.setdefault("cost_usd", estimate_cost_usd(model, input_tokens, output_tokens))
@@ -530,9 +581,14 @@ async def generate(request: Request) -> JSONResponse:
             if isinstance(exc, GenerationError):
                 model_used = exc.model or model_used
                 fallback = exc.fallback
+                input_tokens = exc.input_tokens
+                output_tokens = exc.output_tokens
             latency_ms = (time.perf_counter() - start) * 1000
             REQUESTS_TOTAL.labels(model=model_used, status=status).inc()
             LATENCY_SECONDS.observe(latency_ms / 1000)
+            # A failed request may still have consumed provider tokens.
+            TOKENS_TOTAL.labels(direction="input").inc(input_tokens)
+            TOKENS_TOTAL.labels(direction="output").inc(output_tokens)
             log_request(
                 {
                     "ts": datetime.now(timezone.utc).isoformat(),
@@ -550,7 +606,17 @@ async def generate(request: Request) -> JSONResponse:
                 }
             )
             raise HTTPException(
-                status_code=http_status, detail={"error": code, "message": safe_message}
+                status_code=http_status,
+                detail={
+                    "error": code,
+                    "message": safe_message,
+                    "model": model_used,
+                    # Failed requests still report what actually happened, so
+                    # callers/evals do not record bogus zeros.
+                    "fallback": fallback,
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                },
             )
 
     latency_ms = (time.perf_counter() - start) * 1000

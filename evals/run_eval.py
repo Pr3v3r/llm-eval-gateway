@@ -107,11 +107,16 @@ def main() -> int:
                 if not ok_json:
                     error = "invalid_json"
             else:
-                # Prefer the safe structured error code over the raw status.
+                # Prefer the safe structured error payload over the raw status,
+                # and recover the telemetry the gateway reports for failures.
                 payload = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else None
                 detail = payload.get("detail") if isinstance(payload, dict) else None
-                if isinstance(detail, dict) and detail.get("error"):
-                    error = str(detail["error"])
+                if isinstance(detail, dict):
+                    error = str(detail.get("error") or f"http_{resp.status_code}")
+                    model_used = str(detail.get("model") or model_used)
+                    input_tokens = int(detail.get("input_tokens", 0) or 0)
+                    output_tokens = int(detail.get("output_tokens", 0) or 0)
+                    fallback = bool(detail.get("fallback", False))
                 else:
                     error = f"http_{resp.status_code}"
 
