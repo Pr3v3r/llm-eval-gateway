@@ -307,9 +307,18 @@ async def ollama_generate(model: str, prompt: str, system_prompt: str) -> Dict[s
     async with httpx.AsyncClient(timeout=timeout) as client:
         resp = await client.post(url, json=body)
     if resp.status_code >= 400:
-        raise httpx.HTTPStatusError(
+        exc = httpx.HTTPStatusError(
             f"Ollama error {resp.status_code}", request=resp.request, response=resp
         )
+        try:
+            provider_error = str(resp.json().get("error") or "")
+        except (ValueError, AttributeError):
+            provider_error = ""
+        if "not found" in provider_error.lower():
+            # The configured primary model is not present locally, so retrying it
+            # can never succeed: skip primary retries and try the fallback once.
+            exc.fallback_eligible = True
+        raise exc
     try:
         data = resp.json()
     except json.JSONDecodeError as exc:
@@ -494,7 +503,13 @@ async def resilient_generate(
                 span.set_attribute("error.code", code)
                 span.set_attribute("error.type", type(exc).__name__)
                 span.set_status(Status(StatusCode.ERROR, message))
-                retry = _is_retryable(exc) and attempt < PRIMARY_MAX_ATTEMPTS - 1
+                # A missing local model can never succeed on a retry, so go
+                # straight to the configured fallback instead.
+                retry = (
+                    _is_retryable(exc)
+                    and not getattr(exc, "fallback_eligible", False)
+                    and attempt < PRIMARY_MAX_ATTEMPTS - 1
+                )
             else:
                 span.set_attribute("input_tokens", result.get("input_tokens", 0))
                 span.set_attribute("output_tokens", result.get("output_tokens", 0))
@@ -504,8 +519,11 @@ async def resilient_generate(
             continue
         break
 
-    # Fallback: a single bounded attempt, only after retryable primary failures.
-    if last_exc is not None and _is_retryable(last_exc):
+    # Fallback: a single bounded attempt, only after retryable primary failures
+    # (or a primary model that does not exist and can never succeed).
+    if last_exc is not None and (
+        _is_retryable(last_exc) or getattr(last_exc, "fallback_eligible", False)
+    ):
         FALLBACKS_TOTAL.inc()
         with tracer.start_as_current_span(
             "model_call", record_exception=False, set_status_on_exception=False

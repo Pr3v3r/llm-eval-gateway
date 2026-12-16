@@ -640,6 +640,79 @@ def test_ollama_missing_model_is_a_clear_config_error(monkeypatch, tmp_path):
     assert resp.json()["detail"]["error"] == "provider_not_configured"
 
 
+def test_missing_primary_model_falls_back_exactly_once(monkeypatch, tmp_path):
+    attempts = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        model = json.loads(request.content)["model"]
+        attempts.append(model)
+        if model == "nope":
+            return httpx.Response(404, json={"error": "model 'nope' not found"})
+        return httpx.Response(
+            200,
+            json={
+                "message": {"role": "assistant", "content": json.dumps(VALID_OUTPUT)},
+                "prompt_eval_count": 4,
+                "eval_count": 6,
+            },
+        )
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    with gateway(
+        monkeypatch,
+        tmp_path,
+        LLM_MOCK="0",
+        PRIMARY_MODEL="ollama:nope",
+        FALLBACK_MODEL="ollama:qwen3:14b",
+        OLLAMA_URL="http://ollama.local:11434",
+    ) as (main, client):
+        install_transport(monkeypatch, handler)
+        resp = client.post("/v1/generate", json={"input": "database outage"})
+        metrics = client.get("/metrics").text
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["fallback"] is True
+    assert data["model"] == "ollama:qwen3:14b"
+    assert data["output"] == VALID_OUTPUT
+    # a missing model is never retried: exactly one primary then one fallback
+    assert attempts == ["nope", "qwen3:14b"]
+    assert metric_value(metrics, "llm_fallbacks_total") == 1.0
+
+
+def test_missing_primary_model_with_missing_fallback_stays_a_safe_error(
+    monkeypatch, tmp_path
+):
+    attempts = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        model = json.loads(request.content)["model"]
+        attempts.append(model)
+        return httpx.Response(404, json={"error": f"model '{model}' not found"})
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    with gateway(
+        monkeypatch,
+        tmp_path,
+        LLM_MOCK="0",
+        PRIMARY_MODEL="ollama:nope",
+        FALLBACK_MODEL="ollama:qwen3:14b",
+        OLLAMA_URL="http://ollama.local:11434",
+    ) as (main, client):
+        install_transport(monkeypatch, handler)
+        resp = client.post("/v1/generate", json={"input": "database outage"})
+        metrics = client.get("/metrics").text
+
+    detail = resp.json()["detail"]
+    assert resp.status_code == 503
+    assert detail["error"] == "provider_not_configured"
+    # still the existing sanitized message: raw provider text is never echoed
+    assert "nope" not in detail["message"]
+    assert attempts == ["nope", "qwen3:14b"]
+    assert detail["fallback"] is True
+    assert metric_value(metrics, "llm_fallbacks_total") == 1.0
+
+
 # --------------------------------------------------------------------------- #
 # 6. Cost accounting
 # --------------------------------------------------------------------------- #
