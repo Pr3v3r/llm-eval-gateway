@@ -1,0 +1,189 @@
+{
+  "total": 20,
+  "json_validity": 1.0,
+  "category_accuracy": 0.85,
+  "p95_latency_ms": 24.957769050161005,
+  "passed": true,
+  "rows": [
+    {
+      "id": "net-1",
+      "expected": "network",
+      "got": "network",
+      "valid": true,
+      "cat_ok": true,
+      "latency_ms": 23.38,
+      "error": ""
+    },
+    {
+      "id": "net-2",
+      "expected": "network",
+      "got": "network",
+      "valid": true,
+      "cat_ok": true,
+      "latency_ms": 13.7,
+      "error": ""
+    },
+    {
+      "id": "net-3",
+      "expected": "network",
+      "got": "network",
+      "valid": true,
+      "cat_ok": true,
+      "latency_ms": 13.36,
+      "error": ""
+    },
+    {
+      "id": "db-1",
+      "expected": "database",
+      "got": "database",
+      "valid": true,
+      "cat_ok": true,
+      "latency_ms": 13.18,
+      "error": ""
+    },
+    {
+      "id": "db-2",
+      "expected": "database",
+      "got": "database",
+      "valid": true,
+      "cat_ok": true,
+      "latency_ms": 13.35,
+      "error": ""
+    },
+    {
+      "id": "db-3",
+      "expected": "database",
+      "got": "database",
+      "valid": true,
+      "cat_ok": true,
+      "latency_ms": 13.45,
+      "error": ""
+    },
+    {
+      "id": "stor-1",
+      "expected": "storage",
+      "got": "storage",
+      "valid": true,
+      "cat_ok": true,
+      "latency_ms": 13.59,
+      "error": ""
+    },
+    {
+      "id": "stor-2",
+      "expected": "storage",
+      "got": "network",
+      "valid": true,
+      "cat_ok": false,
+      "latency_ms": 13.43,
+      "error": ""
+    },
+    {
+      "id": "auth-1",
+      "expected": "auth",
+      "got": "auth",
+      "valid": true,
+      "cat_ok": true,
+      "latency_ms": 13.58,
+      "error": ""
+    },
+    {
+      "id": "auth-2",
+      "expected": "auth",
+      "got": "auth",
+      "valid": true,
+      "cat_ok": true,
+      "latency_ms": 13.95,
+      "error": ""
+    },
+    {
+      "id": "auth-3",
+      "expected": "auth",
+      "got": "auth",
+      "valid": true,
+      "cat_ok": true,
+      "latency_ms": 13.74,
+      "error": ""
+    },
+    {
+      "id": "dep-1",
+      "expected": "deployment",
+      "got": "deployment",
+      "valid": true,
+      "cat_ok": true,
+      "latency_ms": 13.63,
+      "error": ""
+    },
+    {
+      "id": "dep-2",
+      "expected": "deployment",
+      "got": "deployment",
+      "valid": true,
+      "cat_ok": true,
+      "latency_ms": 15.59,
+      "error": ""
+    },
+    {
+      "id": "dep-3",
+      "expected": "deployment",
+      "got": "deployment",
+      "valid": true,
+      "cat_ok": true,
+      "latency_ms": 14.55,
+      "error": ""
+    },
+    {
+      "id": "app-1",
+      "expected": "application",
+      "got": "application",
+      "valid": true,
+      "cat_ok": true,
+      "latency_ms": 14.57,
+      "error": ""
+    },
+    {
+      "id": "app-2",
+      "expected": "application",
+      "got": "application",
+      "valid": true,
+      "cat_ok": true,
+      "latency_ms": 15.5,
+      "error": ""
+    },
+    {
+      "id": "app-3",
+      "expected": "application",
+      "got": "network",
+      "valid": true,
+      "cat_ok": false,
+      "latency_ms": 16.79,
+      "error": ""
+    },
+    {
+      "id": "sec-1",
+      "expected": "security",
+      "got": "security",
+      "valid": true,
+      "cat_ok": true,
+      "latency_ms": 17.1,
+      "error": ""
+    },
+    {
+      "id": "sec-2",
+      "expected": "security",
+      "got": "auth",
+      "valid": true,
+      "cat_ok": false,
+      "latency_ms": 25.04,
+      "error": ""
+    },
+    {
+      "id": "cap-1",
+      "expected": "capacity",
+      "got": "capacity",
+      "valid": true,
+      "cat_ok": true,
+      "latency_ms": 18.53,
+      "error": ""
+    }
+  ]
+}
