@@ -58,7 +58,8 @@ LLM_MOCK=1 (in-process FastAPI TestClient over evals/dataset.jsonl, temp SQLite 
 | Category accuracy | 85.0% (17/20) |
 | p50 latency | 13.08 ms |
 | p95 latency | 25.34 ms |
-| Total estimated cost (app estimate) | $0.00011187 USD |
+| Total estimated cost (app estimate) | $0.00011187 USD *(pre-fix: mock made no API call but was billed at the default rate)* |
+| Total estimated cost (app estimate, corrected 2026-12-15) | **$0.00000000 USD** (mock mode makes no API call) |
 | Result | PASS (validity ≥100%, accuracy ≥85%, p95 ≤ 8000 ms SLA) |
 
 ## 4) Guardrail & PII/secrets stress test (local app, mock mode)
@@ -109,4 +110,4 @@ os.environ['LLM_MOCK']='0'
 raise SystemExit(subprocess.run([sys.executable,'evals/run_eval.py'], env=os.environ.copy()).returncode)
 PY
 ```
-Raw intermediate JSON artifacts from stress/instrumented runs may be generated under `/tmp` (not committed). `evals/results.json` is produced by eval runs (gitignored).
+Raw intermediate JSON artifacts from stress/instrumented runs may be generated under `/tmp` (not committed). `evals/results/` holds one timestamped JSON file per eval run (gitignored); the legacy `evals/results.json` is no longer written.

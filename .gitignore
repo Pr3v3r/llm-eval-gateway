@@ -5,3 +5,4 @@ __pycache__/
 *.pyc
 .pytest_cache/
 evals/results.json
+evals/results/

@@ -16,6 +16,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from opentelemetry import trace
+from opentelemetry.trace import Status, StatusCode
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, ConsoleSpanExporter
@@ -38,6 +39,9 @@ FALLBACKS_TOTAL = Counter("llm_fallbacks_total", "Total fallback events", regist
 GUARDRAIL_TRIGGERS_TOTAL = Counter(
     "llm_guardrail_triggers_total", "Guardrail redactions by type", ["type"], registry=REGISTRY
 )
+
+# Bounded retry budget: N primary attempts, then a single fallback attempt.
+PRIMARY_MAX_ATTEMPTS = 2
 
 # --- OpenTelemetry (console exporter only when OTEL_CONSOLE=1) ---
 _tracer_provider: Optional[TracerProvider] = None
@@ -87,12 +91,85 @@ PRICE_TABLE_USD_PER_MILLION: Dict[str, Tuple[float, float]] = {
     "default": (0.10, 0.40),
 }
 
+# Strict structured-output contract shared by every prompt version.
+VALID_CATEGORIES = frozenset(
+    {"network", "database", "storage", "auth", "deployment", "application", "security", "capacity"}
+)
+VALID_SEVERITIES = frozenset({"P1", "P2", "P3", "P4"})
+REQUIRED_OUTPUT_FIELDS = ("category", "severity", "summary", "next_step")
+
 
 def estimate_cost_usd(model: str, input_tokens: int, output_tokens: int) -> float:
+    if model.startswith("ollama:"):
+        # Local inference through Ollama does not incur per-token API charges.
+        return 0.0
     inp_rate, out_rate = PRICE_TABLE_USD_PER_MILLION.get(
         model, PRICE_TABLE_USD_PER_MILLION["default"]
     )
     return (input_tokens / 1_000_000) * inp_rate + (output_tokens / 1_000_000) * out_rate
+
+
+class OutputValidationError(ValueError):
+    """Model output failed strict schema/enum validation. Retryable."""
+
+
+class ProviderConfigError(RuntimeError):
+    """Live provider is not configured. Clear, non-retryable config error."""
+
+
+# Fixed, secret-free guidance surfaced to clients when a live provider is unset.
+PROVIDER_NOT_CONFIGURED_MESSAGE = (
+    "GEMINI_API_KEY is not set; provide it for live Gemini calls "
+    "or set LLM_MOCK=1 for explicit mock mode"
+)
+
+
+class GenerationError(Exception):
+    """Sanitized failure carrying safe messaging plus telemetry context."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        status: int,
+        model: str,
+        fallback: bool,
+        cause: Optional[BaseException] = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status = status
+        self.model = model
+        self.fallback = fallback
+        self.cause = cause
+
+
+def validate_triage_output(output: Any) -> Dict[str, Any]:
+    """Strictly validate the triage JSON contract.
+
+    Rejects non-objects, missing required fields, empty values, unknown
+    categories and out-of-range severities. Raises OutputValidationError.
+    """
+    if not isinstance(output, dict):
+        raise OutputValidationError("model output is not a JSON object")
+    missing = [f for f in REQUIRED_OUTPUT_FIELDS if f not in output]
+    if missing:
+        raise OutputValidationError("missing required fields: " + ", ".join(missing))
+    for field in REQUIRED_OUTPUT_FIELDS:
+        value = output[field]
+        if not isinstance(value, str) or not value.strip():
+            raise OutputValidationError(f"field '{field}' must be a non-empty string")
+    category = output["category"].strip().lower()
+    if category not in VALID_CATEGORIES:
+        raise OutputValidationError("invalid category value")
+    severity = output["severity"].strip().upper()
+    if severity not in VALID_SEVERITIES:
+        raise OutputValidationError("invalid severity value")
+    normalized = dict(output)
+    normalized["category"] = category
+    normalized["severity"] = severity
+    return normalized
 
 
 def _env(name: str, default: str = "") -> str:
@@ -100,7 +177,24 @@ def _env(name: str, default: str = "") -> str:
 
 
 def is_mock_mode() -> bool:
-    return _env("LLM_MOCK", "0") == "1" or not _env("GEMINI_API_KEY", "").strip()
+    """Mock mode is explicit: only LLM_MOCK=1 enables it.
+
+    Missing provider credentials never silently select mock mode; the selected
+    provider raises a clear configuration error instead.
+    """
+    return _env("LLM_MOCK", "0") == "1"
+
+
+def resolve_provider(model: str) -> Tuple[str, str]:
+    """Resolve (provider, model_name) from a configured model string.
+
+    `ollama:<name>` routes to the local Ollama provider; anything else routes
+    to Gemini. An empty `<name>` falls back to OLLAMA_MODEL.
+    """
+    if model.startswith("ollama:"):
+        name = model.split(":", 1)[1].strip() or _env("OLLAMA_MODEL", "llama3.2")
+        return "ollama", name
+    return "gemini", model
 
 
 def _classify_mock(text: str) -> str:
@@ -139,13 +233,83 @@ async def mock_generate(model: str, prompt: str, prompt_version: str, is_primary
     }
     input_tokens = max(1, len(prompt.split()))
     output_tokens = max(1, len(json.dumps(output).split()))
-    return {"output": output, "input_tokens": input_tokens, "output_tokens": output_tokens}
+    # Mock mode makes no API call, so it must never report a non-zero cost.
+    return {
+        "output": output,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cost_usd": 0.0,
+    }
+
+
+def _parse_json_object(text: str) -> Dict[str, Any]:
+    """Parse a provider response into a JSON object, tolerating fenced/prose output."""
+    if not isinstance(text, str) or not text.strip():
+        raise OutputValidationError("model returned an empty response")
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", text, re.DOTALL)
+        if not match:
+            raise OutputValidationError("model did not return valid JSON")
+        try:
+            parsed = json.loads(match.group(0))
+        except json.JSONDecodeError as exc:
+            raise OutputValidationError("model did not return valid JSON") from exc
+    if not isinstance(parsed, dict):
+        raise OutputValidationError("model output is not a JSON object")
+    return parsed
+
+
+async def ollama_generate(model: str, prompt: str, system_prompt: str) -> Dict[str, Any]:
+    """Minimal local Ollama provider. Never pulls or downloads models."""
+    base_url = _env("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
+    url = f"{base_url}/api/chat"
+    body = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": prompt},
+        ],
+        "format": "json",
+        "stream": False,
+        # qwen3 and other reasoning models waste latency/tokens on hidden
+        # thinking; disable it for deterministic structured triage output.
+        "think": False,
+        "options": {"temperature": 0},
+    }
+    timeout = httpx.Timeout(30.0, connect=5.0)
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        resp = await client.post(url, json=body)
+    if resp.status_code >= 400:
+        raise httpx.HTTPStatusError(
+            f"Ollama error {resp.status_code}", request=resp.request, response=resp
+        )
+    try:
+        data = resp.json()
+    except json.JSONDecodeError as exc:
+        raise OutputValidationError("provider returned a non-JSON body") from exc
+    if not isinstance(data, dict):
+        raise OutputValidationError("provider returned a non-object JSON body")
+    if data.get("error"):
+        raise OutputValidationError("provider reported an error response")
+    text = (data.get("message") or {}).get("content", "")
+    output = _parse_json_object(text)
+    input_tokens = int(data.get("prompt_eval_count", 0) or 0)
+    output_tokens = int(data.get("eval_count", 0) or 0)
+    # Local inference: no per-token API charge.
+    return {
+        "output": output,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cost_usd": 0.0,
+    }
 
 
 async def gemini_generate(model: str, prompt: str, system_prompt: str) -> Dict[str, Any]:
     api_key = _env("GEMINI_API_KEY", "").strip()
     if not api_key:
-        raise RuntimeError("missing GEMINI_API_KEY")
+        raise ProviderConfigError(PROVIDER_NOT_CONFIGURED_MESSAGE)
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
     body = {
@@ -160,44 +324,98 @@ async def gemini_generate(model: str, prompt: str, system_prompt: str) -> Dict[s
         raise httpx.HTTPStatusError(
             f"Gemini error {resp.status_code}", request=resp.request, response=resp
         )
-    data = resp.json()
-    text = (
-        data.get("candidates", [{}])[0]
-        .get("content", {})
-        .get("parts", [{}])[0]
-        .get("text", "")
-    )
     try:
-        output = json.loads(text)
-    except Exception:
-        # try to extract JSON object
-        m = re.search(r"\{.*\}", text, re.DOTALL)
-        if not m:
-            raise ValueError("Model did not return valid JSON")
-        output = json.loads(m.group(0))
+        data = resp.json()
+    except json.JSONDecodeError as exc:
+        raise OutputValidationError("provider returned a non-JSON body") from exc
+    candidates = data.get("candidates") or []
+    if not candidates:
+        raise OutputValidationError("provider returned no candidates")
+    parts = (candidates[0].get("content") or {}).get("parts") or [{}]
+    output = _parse_json_object(parts[0].get("text", ""))
     usage = data.get("usageMetadata", {}) or {}
     input_tokens = int(usage.get("promptTokenCount", 0) or 0)
     output_tokens = int(usage.get("candidatesTokenCount", 0) or 0)
     return {"output": output, "input_tokens": input_tokens, "output_tokens": output_tokens}
 
 
+def safe_error(exc: Optional[BaseException]) -> Tuple[str, str, int]:
+    """Map an internal failure to a safe (code, message, HTTP status).
+
+    Never embeds raw provider exception text, which may carry URLs,
+    credentials, prompts or other sensitive data.
+    """
+    if exc is None:
+        return "generation_failed", "Generation failed", 502
+    if isinstance(exc, GenerationError):
+        return exc.code, exc.message, exc.status
+    if isinstance(exc, ProviderConfigError):
+        return "provider_not_configured", PROVIDER_NOT_CONFIGURED_MESSAGE, 503
+    if isinstance(exc, OutputValidationError):
+        return "invalid_model_output", "Model returned output that failed strict validation", 502
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code if exc.response is not None else 0
+        if code == 404:
+            return "provider_not_configured", "Configured provider endpoint or model was not found", 503
+        if code == 429:
+            return "provider_rate_limited", "Provider rate limited the request", 503
+        if code >= 500:
+            return "provider_unavailable", "Provider is temporarily unavailable", 502
+        return "provider_rejected_request", "Provider rejected the request", 502
+    if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
+        return "provider_timeout", "Provider did not respond in time", 504
+    if isinstance(exc, httpx.TransportError):
+        return "provider_unreachable", "Provider could not be reached", 502
+    return "generation_failed", "Generation failed", 502
+
+
 def _is_retryable(exc: Exception) -> bool:
-    if isinstance(exc, (httpx.TimeoutException, httpx.ConnectError)):
+    """Bounded retry policy.
+
+    Transient transport/provider faults and malformed model output are
+    retried; configuration errors and client-side rejections are not.
+    """
+    if isinstance(exc, ProviderConfigError):
+        return False
+    if isinstance(exc, OutputValidationError):
         return True
     if isinstance(exc, httpx.HTTPStatusError):
         code = exc.response.status_code if exc.response is not None else 0
         return code == 429 or code >= 500
+    if isinstance(exc, (httpx.TransportError, TimeoutError)):
+        return True
     if isinstance(exc, RuntimeError) and "mock primary failure" in str(exc):
         return True
     return False
 
 
+def _as_generation_error(
+    exc: Optional[BaseException], *, model: str, fallback: bool
+) -> GenerationError:
+    code, message, status = safe_error(exc)
+    return GenerationError(code, message, status, model, fallback, exc)
+
+
 async def call_model(model: str, prompt: str, prompt_version: str, is_primary: bool) -> Dict[str, Any]:
-    mock = is_mock_mode()
     system_prompt = SYSTEM_PROMPTS[prompt_version]
-    if mock:
-        return await mock_generate(model, prompt, prompt_version, is_primary)
-    return await gemini_generate(model, prompt, system_prompt)
+    if is_mock_mode():
+        provider = "mock"
+        result = await mock_generate(model, prompt, prompt_version, is_primary)
+    else:
+        provider, model_name = resolve_provider(model)
+        if provider == "ollama":
+            result = await ollama_generate(model_name, prompt, system_prompt)
+        else:
+            result = await gemini_generate(model_name, prompt, system_prompt)
+    # Strict structured output validation for every provider and mode.
+    result["output"] = validate_triage_output(result.get("output"))
+    input_tokens = int(result.get("input_tokens", 0) or 0)
+    output_tokens = int(result.get("output_tokens", 0) or 0)
+    result["input_tokens"] = input_tokens
+    result["output_tokens"] = output_tokens
+    result.setdefault("cost_usd", estimate_cost_usd(model, input_tokens, output_tokens))
+    result["provider"] = provider
+    return result
 
 
 async def resilient_generate(
@@ -206,37 +424,59 @@ async def resilient_generate(
     primary = _env("PRIMARY_MODEL", "gemini-1.5-flash")
     fallback_model = _env("FALLBACK_MODEL", "gemini-1.5-flash-8b")
 
-    # Primary: 2 attempts with exponential backoff
+    # Primary: bounded attempts with exponential backoff between them.
     last_exc: Optional[Exception] = None
-    for attempt in range(2):
-        try:
-            with tracer.start_as_current_span("model_call") as span:
-                span.set_attribute("model", primary)
-                span.set_attribute("prompt_version", prompt_version)
-                span.set_attribute("fallback", False)
+    for attempt in range(PRIMARY_MAX_ATTEMPTS):
+        retry = False
+        with tracer.start_as_current_span(
+            "model_call", record_exception=False, set_status_on_exception=False
+        ) as span:
+            span.set_attribute("model", primary)
+            span.set_attribute("prompt_version", prompt_version)
+            span.set_attribute("fallback", False)
+            span.set_attribute("attempt", attempt + 1)
+            try:
                 result = await call_model(primary, redacted_prompt, prompt_version, is_primary=True)
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                code, message, _ = safe_error(exc)
+                span.set_attribute("error.code", code)
+                span.set_attribute("error.type", type(exc).__name__)
+                span.set_status(Status(StatusCode.ERROR, message))
+                retry = _is_retryable(exc) and attempt < PRIMARY_MAX_ATTEMPTS - 1
+            else:
                 span.set_attribute("input_tokens", result.get("input_tokens", 0))
                 span.set_attribute("output_tokens", result.get("output_tokens", 0))
-            return result, primary, False
-        except Exception as exc:  # noqa: BLE001
-            last_exc = exc
-            if not _is_retryable(exc) or attempt == 1:
-                break
+                return result, primary, False
+        if retry:
             await asyncio.sleep(0.2 * (2 ** attempt))
+            continue
+        break
 
-    # Fallback: once on retryable failures
+    # Fallback: a single bounded attempt, only after retryable primary failures.
     if last_exc is not None and _is_retryable(last_exc):
-        with tracer.start_as_current_span("model_call") as span:
+        FALLBACKS_TOTAL.inc()
+        with tracer.start_as_current_span(
+            "model_call", record_exception=False, set_status_on_exception=False
+        ) as span:
             span.set_attribute("model", fallback_model)
             span.set_attribute("prompt_version", prompt_version)
             span.set_attribute("fallback", True)
-            result = await call_model(fallback_model, redacted_prompt, prompt_version, is_primary=False)
-            span.set_attribute("input_tokens", result.get("input_tokens", 0))
-            span.set_attribute("output_tokens", result.get("output_tokens", 0))
-        return result, fallback_model, True
+            span.set_attribute("attempt", 1)
+            try:
+                result = await call_model(fallback_model, redacted_prompt, prompt_version, is_primary=False)
+            except Exception as exc:  # noqa: BLE001
+                code, message, _ = safe_error(exc)
+                span.set_attribute("error.code", code)
+                span.set_attribute("error.type", type(exc).__name__)
+                span.set_status(Status(StatusCode.ERROR, message))
+                raise _as_generation_error(exc, model=fallback_model, fallback=True) from None
+            else:
+                span.set_attribute("input_tokens", result.get("input_tokens", 0))
+                span.set_attribute("output_tokens", result.get("output_tokens", 0))
+                return result, fallback_model, True
 
-    assert last_exc is not None
-    raise last_exc
+    raise _as_generation_error(last_exc, model=primary, fallback=False)
 
 
 @app.get("/health")
@@ -267,9 +507,11 @@ async def generate(request: Request) -> JSONResponse:
     output: Dict[str, Any] = {}
     input_tokens = 0
     output_tokens = 0
-    try:
-        with tracer.start_as_current_span("generate_request") as span:
-            span.set_attribute("prompt_version", prompt_version)
+    with tracer.start_as_current_span(
+        "generate_request", record_exception=False, set_status_on_exception=False
+    ) as span:
+        span.set_attribute("prompt_version", prompt_version)
+        try:
             result, model_used, fallback = await resilient_generate(redacted_prompt, prompt_version)
             output = result.get("output", {})
             input_tokens = int(result.get("input_tokens", 0) or 0)
@@ -277,46 +519,54 @@ async def generate(request: Request) -> JSONResponse:
             span.set_attribute("model", model_used)
             span.set_attribute("fallback", fallback)
             span.set_attribute("tokens", input_tokens + output_tokens)
-    except Exception as exc:  # noqa: BLE001
-        status = "error"
-        latency_ms = (time.perf_counter() - start) * 1000
-        REQUESTS_TOTAL.labels(model=model_used, status=status).inc()
-        LATENCY_SECONDS.observe(latency_ms / 1000)
-        if fallback:
-            FALLBACKS_TOTAL.inc()
-        log_request(
-            {
-                "ts": datetime.now(timezone.utc).isoformat(),
-                "prompt_version": prompt_version,
-                "model": model_used,
-                "fallback": fallback,
-                "latency_ms": latency_ms,
-                "input_tokens": input_tokens,
-                "output_tokens": output_tokens,
-                "cost_usd": 0.0,
-                "status": status,
-                "redactions": redactions,
-                "redacted_prompt": redacted_prompt,
-                "response_snippet": str(exc),
-            }
-        )
-        raise HTTPException(status_code=502, detail=f"Generation failed: {exc}")
+        except Exception as exc:  # noqa: BLE001
+            # Log/report only a safe error code: never the raw provider text.
+            code, safe_message, http_status = safe_error(exc)
+            cause = exc.cause if isinstance(exc, GenerationError) else exc
+            span.set_attribute("error.code", code)
+            span.set_attribute("error.type", type(cause).__name__)
+            span.set_status(Status(StatusCode.ERROR, safe_message))
+            status = "error"
+            if isinstance(exc, GenerationError):
+                model_used = exc.model or model_used
+                fallback = exc.fallback
+            latency_ms = (time.perf_counter() - start) * 1000
+            REQUESTS_TOTAL.labels(model=model_used, status=status).inc()
+            LATENCY_SECONDS.observe(latency_ms / 1000)
+            log_request(
+                {
+                    "ts": datetime.now(timezone.utc).isoformat(),
+                    "prompt_version": prompt_version,
+                    "model": model_used,
+                    "fallback": fallback,
+                    "latency_ms": latency_ms,
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                    "cost_usd": 0.0,
+                    "status": status,
+                    "redactions": redactions,
+                    "redacted_prompt": redacted_prompt,
+                    "response_snippet": f"{code}: {safe_message} [{type(cause).__name__}]",
+                }
+            )
+            raise HTTPException(
+                status_code=http_status, detail={"error": code, "message": safe_message}
+            )
 
     latency_ms = (time.perf_counter() - start) * 1000
-    cost_usd = estimate_cost_usd(model_used, input_tokens, output_tokens)
+    cost_usd = float(result.get("cost_usd") or 0.0)
 
     REQUESTS_TOTAL.labels(model=model_used, status=status).inc()
     LATENCY_SECONDS.observe(latency_ms / 1000)
     TOKENS_TOTAL.labels(direction="input").inc(input_tokens)
     TOKENS_TOTAL.labels(direction="output").inc(output_tokens)
     COST_USD_TOTAL.inc(cost_usd)
-    if fallback:
-        FALLBACKS_TOTAL.inc()
 
     response_payload = {
         "output": output,
         "model": model_used,
         "fallback": fallback,
+        "mode": "mock" if is_mock_mode() else "live",
         "latency_ms": round(latency_ms, 2),
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from statistics import quantiles
 from typing import Any, Dict, List
@@ -41,10 +43,18 @@ def p95(values: List[float]) -> float:
 
 
 def main() -> int:
-    os.environ.setdefault("LLM_MOCK", "1")
+    # Mock mode must be explicit: only LLM_MOCK=1 enables it. Never infer mock
+    # from missing credentials -- a missing key while live is a configuration
+    # error, not a silent downgrade to the mock classifier.
+    if os.getenv("LLM_MOCK", "").strip() == "":
+        os.environ["LLM_MOCK"] = "0"
+        print("LLM_MOCK not set -> running live (set LLM_MOCK=1 for the mock eval).")
     os.environ.setdefault("MOCK_FAIL_PRIMARY", "0")
     os.environ.setdefault("OTEL_CONSOLE", "0")
     sla_ms = float(os.getenv("LATENCY_SLA_MS", "8000"))
+    # Eval mode/model are fixed for the whole run and recorded in every row.
+    mode = "mock" if os.getenv("LLM_MOCK", "0") == "1" else "live"
+    default_model = os.getenv("PRIMARY_MODEL", "gemini-1.5-flash")
 
     # Use temp SQLite DB for eval
     with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
@@ -75,8 +85,16 @@ def main() -> int:
             next_ok = False
             category = ""
             error = ""
+            model_used = default_model
+            input_tokens = 0
+            output_tokens = 0
+            fallback = False
             if resp.status_code == 200:
                 data = resp.json()
+                model_used = str(data.get("model") or default_model)
+                input_tokens = int(data.get("input_tokens", 0) or 0)
+                output_tokens = int(data.get("output_tokens", 0) or 0)
+                fallback = bool(data.get("fallback", False))
                 out = data.get("output")
                 if isinstance(out, dict):
                     keys = {"category", "severity", "summary", "next_step"}
@@ -89,7 +107,13 @@ def main() -> int:
                 if not ok_json:
                     error = "invalid_json"
             else:
-                error = f"http_{resp.status_code}"
+                # Prefer the safe structured error code over the raw status.
+                payload = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else None
+                detail = payload.get("detail") if isinstance(payload, dict) else None
+                if isinstance(detail, dict) and detail.get("error"):
+                    error = str(detail["error"])
+                else:
+                    error = f"http_{resp.status_code}"
 
             if ok_json and summary_ok and next_ok:
                 valid_json_count += 1
@@ -99,11 +123,16 @@ def main() -> int:
             rows.append(
                 {
                     "id": case["id"],
-                    "expected": case["expected_category"],
-                    "got": category,
-                    "valid": ok_json and summary_ok and next_ok,
-                    "cat_ok": cat_ok,
+                    "expected_category": case["expected_category"],
+                    "predicted_category": category,
+                    "schema_valid": ok_json and summary_ok and next_ok,
+                    "category_correct": cat_ok,
+                    "model": model_used,
+                    "mode": mode,
                     "latency_ms": round(latency_ms, 2),
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                    "fallback": fallback,
                     "error": error,
                 }
             )
@@ -114,19 +143,31 @@ def main() -> int:
         p95_latency = p95(latencies)
 
         # Print results table
-        header = f"{'ID':<8} {'EXP':<12} {'GOT':<12} {'VALID':<7} {'CAT':<5} {'LAT(ms)':<10} {'ERR'}"
+        header = (
+            f"{'ID':<8} {'EXP':<12} {'GOT':<12} {'SCHEMA':<7} {'CAT':<5} "
+            f"{'LAT(ms)':<10} {'TOK(in/out)':<13} {'FALLBACK':<9} {'ERR'}"
+        )
         print(header)
         print("-" * len(header))
         for r in rows:
             print(
-                f"{r['id']:<8} {r['expected']:<12} {r['got']:<12} "
-                f"{str(r['valid']):<7} {str(r['cat_ok']):<5} {r['latency_ms']:<10} {r['error']}"
+                f"{r['id']:<8} {r['expected_category']:<12} {r['predicted_category']:<12} "
+                f"{str(r['schema_valid']):<7} {str(r['category_correct']):<5} "
+                f"{r['latency_ms']:<10} {str(r['input_tokens']) + '/' + str(r['output_tokens']):<13} "
+                f"{str(r['fallback']):<9} {r['error']}"
             )
         print("-" * len(header))
         print(f"Cases: {total}")
+        print(f"Model: {default_model}")
+        print(f"Mode: {mode}")
         print(f"JSON validity: {json_validity*100:.1f}% ({valid_json_count}/{total})")
         print(f"Category accuracy: {category_accuracy*100:.1f}% ({correct_category}/{total})")
         print(f"p95 latency: {p95_latency:.2f} ms (SLA {sla_ms} ms)")
+        print(
+            f"Tokens: {sum(r['input_tokens'] for r in rows)} in / "
+            f"{sum(r['output_tokens'] for r in rows)} out"
+        )
+        print(f"Fallback requests: {sum(1 for r in rows if r['fallback'])}/{total}")
 
         passed = (
             json_validity >= 1.0
@@ -135,15 +176,37 @@ def main() -> int:
         )
         print("RESULT:", "PASS" if passed else "FAIL")
 
+        if not passed and rows and all(r["error"] == "provider_not_configured" for r in rows):
+            print(
+                "Hint: the selected live provider is not configured. Set GEMINI_API_KEY "
+                "for Gemini, point PRIMARY_MODEL at 'ollama:<model>' for local Ollama, "
+                "or set LLM_MOCK=1 to run the mock eval."
+            )
+
         results = {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "model": default_model,
+            "mode": mode,
             "total": total,
             "json_validity": json_validity,
             "category_accuracy": category_accuracy,
             "p95_latency_ms": p95_latency,
+            "total_input_tokens": sum(r["input_tokens"] for r in rows),
+            "total_output_tokens": sum(r["output_tokens"] for r in rows),
+            "fallback_requests": sum(1 for r in rows if r["fallback"]),
             "passed": passed,
             "rows": rows,
         }
-        out_path = ROOT / "evals" / "results.json"
+        # Preserve every run: one timestamped file per run, never overwrite.
+        out_dir = ROOT / "evals" / "results"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        safe_model = re.sub(r"[^A-Za-z0-9._-]+", "-", default_model).strip("-") or "model"
+        out_path = out_dir / f"results_{stamp}_{safe_model}_{mode}.json"
+        suffix = 1
+        while out_path.exists():
+            suffix += 1
+            out_path = out_dir / f"results_{stamp}_{safe_model}_{mode}-{suffix}.json"
         out_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
         print(f"Wrote results to {out_path}")
 
